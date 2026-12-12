@@ -1,0 +1,12 @@
+artifacts/
+*.pkg
+*.zip
+*.dmg
+*.ipsw
+*.img
+*.esf*
+*.show
+*.log
+__pycache__/
+.DS_Store
+.venv/

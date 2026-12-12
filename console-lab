@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Run trusted code against disposable macOS lighting software."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import installers
+from machine import Machine
+from provision import install
+
+ROOT = Path(os.environ.get("CONSOLE_LAB_HOME", Path.home() / ".console-lab"))
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="verb", required=True)
+    versions = sub.add_parser("versions", help="query the publisher's catalog")
+    versions.add_argument("product", choices=["eos", "ma3"])
+    sub.add_parser("tags", help="list local immutable recipes")
+    for verb in ["create", "run"]:
+        p = sub.add_parser(verb)
+        p.add_argument("tag")
+        if verb == "create":
+            p.add_argument("product", choices=["eos", "ma3"])
+            p.add_argument("version")
+            p.add_argument("--image", default="macos:26")
+            p.add_argument("--sha256", help="required archive SHA-256 if known")
+        p.add_argument("--accept-licenses", action="store_true", required=True,
+                       help="confirm authorization for the VM, vendor terms and Rosetta")
+        p.add_argument("--show", type=Path)
+        p.add_argument("--suite", type=Path, help="stage this directory in the VM")
+        p.add_argument("--guest", help="shell command inside the isolated VM")
+        p.add_argument("--host", help="shell command here, in the caller's directory")
+        p.add_argument("--timeout", type=int, default=900, help="seconds per command")
+        p.add_argument("--port", type=int, help="guest TCP service for a custom adapter")
+        p.add_argument("--setup", help="guest shell command to open the staged show instead of the built-in loader")
+    return parser.parse_args()
+
+
+def main():
+    args = arguments()
+    if args.verb == "versions":
+        print(*installers.source(args.product).versions(), sep="\n")
+        return 0
+    tags = ROOT / "tags"
+    tags.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.verb == "tags":
+        for item in sorted(tags.glob("*.json")):
+            print(item.stem, item.read_text().strip())
+        return 0
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", args.tag):
+        raise ValueError("Use a short alphanumeric tag with - or _")
+    path = tags / (args.tag + ".json")
+    new = args.verb == "create"
+    if new:
+        if path.exists():
+            raise ValueError("Tag already exists. Pick a new name.")
+        product, version, expected, image = args.product, args.version, args.sha256, args.image
+    else:
+        recipe = json.loads(path.read_text())
+        product, version = recipe["product"], recipe["version"]
+        expected, image = recipe["sha256"], recipe["image"]
+    if not re.fullmatch(r"macos:\d+(?:@sha256:[0-9a-f]{64})?", image):
+        raise ValueError("Supply a macos:<major> image")
+    if args.timeout <= 0 or args.port is not None and not 1 <= args.port <= 65535:
+        raise ValueError("Invalid timeout or TCP port")
+    if args.suite and (not args.suite.is_dir() or not args.guest):
+        raise ValueError("--suite requires a directory and --guest")
+    if args.suite and any(p.is_symlink() for p in args.suite.rglob("*")):
+        raise ValueError("Supply a self-contained directory without symlinks")
+    if args.show and not args.show.is_file():
+        raise ValueError("Show file not found")
+    if product == "eos" and not args.setup and (not args.show or args.show.suffix.lower() != ".esf3d"):
+        raise ValueError("The Eos loader needs --show FILE.esf3d")
+    if product == "ma3" and args.show and not args.setup and args.show.suffix.lower() != ".show":
+        raise ValueError("The onPC loader needs a .show file")
+    if product == "ma3" and args.host and not args.port:
+        raise ValueError("Select the guest service to forward with --port")
+    if not (args.guest or args.host):
+        raise ValueError("Specify --guest or --host; use --host '$SHELL' for an interactive lease")
+    started = time.monotonic()
+    root = ROOT / "runs"
+    root.mkdir(mode=0o700, exist_ok=True)
+    record = {"tag": args.tag, "started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "result": "incomplete"}
+    if args.show:
+        record["show_sha256"] = installers.digest(args.show)
+    with tempfile.TemporaryDirectory(prefix="clab-") as temp:
+        vm = Machine(image, Path(temp))
+        report = root / (vm.name + ".json")
+        print("Report:", report, flush=True)
+        try:
+            print("Fetching", product, version, "from publisher", flush=True)
+            package, manifest = installers.fetch(product, version, vm.scratch, expected)
+            manifest["image"] = image
+            if not new:
+                manifest.update(mac_build=recipe["mac_build"], version=recipe["version"])
+            record["recipe"] = manifest
+            with vm.boot():
+                app = install(vm, manifest, package)
+                print("Starting", app, manifest["version"], flush=True)
+                show = ""
+                if args.show:
+                    suffix = args.show.suffix.lower()
+                    if not re.fullmatch(r"\.[a-z0-9]+", suffix):
+                        raise ValueError("Unsupported show extension")
+                    folder = "/Users/lume/Documents/ETC/Eos/ShowArchive" if product == "eos" else "/Users/lume"
+                    vm.shell("mkdir -p " + folder)
+                    show = folder + "/Lab" + suffix
+                    vm.put(args.show, show)
+                    if installers.digest(args.show) != record["show_sha256"]:
+                        raise ValueError("Show changed during transfer")
+                guest_port = args.port or (3032 if product == "eos" else None)
+                env = dict(LAB_PRODUCT=product, LAB_VERSION=manifest["version"], LAB_HOST="127.0.0.1",
+                           LAB_PORT=str(guest_port or ""), LAB_SHOW=show, LAB_APP=app, LAB_TAG=args.tag)
+                if args.setup:
+                    code = vm.run(args.setup, env, None, args.timeout)
+                    if code:
+                        raise RuntimeError("Guest setup failed: " + str(code))
+                elif product == "eos":
+                    from eos import start
+                    lab_port = start(vm, app, manifest["version"], show)
+                else:
+                    from ma3 import load_show, start
+                    start(vm, app)
+                    if show:
+                        load_show(vm, show, manifest["version"])
+                vm.check()
+                if new:
+                    with path.open("x") as tag:
+                        print(json.dumps(manifest, sort_keys=True), file=tag)
+                record["ready_seconds"] = time.monotonic() - started
+                code = 0
+                if args.guest:
+                    print("Running guest command", flush=True)
+                    code = vm.run(args.guest, env, args.suite, args.timeout)
+                    record["guest_exit"] = code
+                if args.host and not code:
+                    if not args.setup and product == "eos" and guest_port == 3032:
+                        port = lab_port
+                    else:
+                        port = vm.forward(guest_port)
+                    env["LAB_PORT"] = str(port)
+                    print(f"Running host command on 127.0.0.1:{port}", flush=True)
+                    code = subprocess.run(["/bin/sh", "-c", args.host], env={**os.environ, **env},
+                                          timeout=args.timeout).returncode
+                    record["host_exit"] = code
+            record["result"] = "failed" if code else "passed"
+            return code
+        finally:
+            record["seconds"] = time.monotonic() - started
+            report.write_text(json.dumps(record, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"console-lab: {error}", file=sys.stderr)
+        sys.exit(1)
